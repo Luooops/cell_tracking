@@ -26,9 +26,6 @@ def export_gnn_well(destination, video, assign, parent=None, recorder=None):
 
 
 def run_test(a):
-    if a.model == 'motion_tracking':
-        from models.motion_tracking.inference import run
-        return run(a)
     os.environ['LAB_TRACKER_DATA'] = str(a.data_root)
     os.environ['LAB_TRACKER_CACHE'] = str(a.destination / 'cache')
     if a.device != 'auto':

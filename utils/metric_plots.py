@@ -21,7 +21,7 @@ RATE_METRICS = [('perfect', 'Perfect tracks', 1.0), ('purity', 'Purity', 100.0),
                 ('identity_link_recall', 'Link recall', 100.0), ('observation_coverage', 'Coverage', 100.0)]
 OUTCOMES = [('recovered', 'Recovered'), ('fragmented', 'Fragmented'), ('mixed', 'Mixed'), ('missing', 'Missing')]
 MODEL_NAMES = {'gnn_tracking': 'GNN', 'gnn_division': 'GNN-division', 'trackastra': 'Trackastra',
-               'motion_tracking': 'Motion', 'classical_tracking': 'Classical'}
+               'classical_tracking': 'Classical'}
 
 # Light, low-saturation family (NMI-pastel style); dark edges keep pale bars readable on white.
 RUN_COLORS = ['#B4C0E4', '#F0C0CC', '#A8D8D0', '#F2D7A6', '#CFC0E8', '#BFDDB0', '#E4CCD8', '#D8D8D8']

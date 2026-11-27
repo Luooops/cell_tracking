@@ -54,13 +54,6 @@
         "max_lost": 3, "area_weight": 5, "shape_weight": 3, "iou_weight": 2,
         "n_history": 3, "gap_growth": 0.35, "deformable": true, "motion_scale": 0.5,
         "gap_close_max_gap": 0, "gap_close_max_distance": 30, "max_close_cost": 12}
-    },
-    "motion_tracking": {
-      "train": {"epochs": 30, "width": 128, "layers": 3, "max_gap": 3,
-        "distance": 60, "max_tokens": 2048, "lr": 0.0001, "seed": 42,
-        "use_successor": true, "successor_weight": 0.1, "detection_dropout": 0.1,
-        "geometric_augmentation": true},
-      "test": {"threshold": 0.5, "max_tokens": 2048, "window_frames": 6, "visualize": true}
     }
   }
 }

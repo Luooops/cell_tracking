@@ -69,12 +69,8 @@ def options(stage, argv=None):
     p.add_argument('--set', action='append', default=[], metavar='KEY=JSON', help='Override a model parameter, e.g. epochs=1')
     p.add_argument('--overwrite', action='store_true', help='Delete an existing run of this model/version/stage and start it again')
     if stage == 'train':
-        p.add_argument('--train-dir', type=Path, nargs='+', help='Motion: existing audited NPZ training windows (one or more roots)')
-        p.add_argument('--val-dir', type=Path, nargs='+', help='Motion: existing audited NPZ validation windows (one or more roots)')
         p.add_argument('--cv', action='store_true', help='GNN: original three-fold cross-validation')
         p.add_argument('--gpus', nargs='+', metavar='ID', help='GNN: CUDA device ids; seeds (or CV folds) train in parallel, one process per GPU')
-    else:
-        p.add_argument('--windows-dir', type=Path, help='Motion: optional independent NPZ window debug mode')
     a = p.parse_args(argv)
     if not a.version or a.version in {'.', '..'} or any(c in a.version for c in '/\\:'):
         p.error('version must be a single directory name')
@@ -90,9 +86,7 @@ def options(stage, argv=None):
         except (ValueError, json.JSONDecodeError):
             p.error('--set requires KEY=JSON')
     try:
-        # Motion training and NPZ window debugging read NPZ only; the dataset then just names the output folder.
-        needs_data = not (a.model == 'motion_tracking' and (stage == 'train' or a.windows_dir))
-        a.dataset_spec = resolve_dataset(cfg, base, a.dataset, a.data_root, must_exist=needs_data)
+        a.dataset_spec = resolve_dataset(cfg, base, a.dataset, a.data_root)
     except FileNotFoundError as exc:
         p.error(str(exc))
     a.dataset, a.data_root = a.dataset_spec['name'], a.dataset_spec['root']

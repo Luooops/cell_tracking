@@ -10,24 +10,9 @@ def main(argv=None):
 
 
 def train_model(a):
-    if a.model not in {'gnn_tracking', 'motion_tracking'}:
-        raise ValueError(f'{a.model} has no training entry (Trackastra fine-tuning is not included)')
-    if a.model == 'motion_tracking':
-        if not a.train_dir or not a.val_dir:
-            raise ValueError('Motion requires --train-dir and --val-dir with NPZ windows. Generate lab CTC windows with python -m models.motion_tracking.prepare_npz --output-root <new directory>.')
-        if a.gpus:
-            raise ValueError('--gpus is GNN only; run separate motion experiments with CUDA_VISIBLE_DEVICES instead')
-        from models.motion_tracking.train import main as train
-        args = ['--train-dir', *map(str, a.train_dir), '--val-dir', *map(str, a.val_dir),
-                '--output', str(a.destination / 'checkpoints'), '--device', a.device]
-        for key, value in a.params.items():
-            if isinstance(value, bool):
-                if value:
-                    args.append('--' + key.replace('_', '-'))
-            else:
-                args.extend(['--' + key.replace('_', '-'), str(value)])
-        save_config(a)
-        return train(args)
+    if a.model != 'gnn_tracking':
+        raise ValueError(f'{a.model} has no training entry here (gnn_bayesian: python -m models.gnn_bayesian.run; '
+                         'Trackastra fine-tuning: models/trackastra/prepare_train.py)')
     if a.gpus and a.device == 'cpu':
         raise ValueError('--gpus cannot be combined with --device cpu')
     ds = a.dataset_spec
