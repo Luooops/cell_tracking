@@ -119,16 +119,11 @@ def main(argv=None, backend_override=None):
     if out_root.exists():
         raise FileExistsError(f'Refusing to overwrite existing output directory: {out_root}')
 
-    if args.data_root is not None:
-        data_root = Path(args.data_root)
-        held_out = set()
-        dataset_name = args.dataset or data_root.name
-    else:
-        cfg, cfg_dir = read_config(args.config)
-        ds = resolve_dataset(cfg, cfg_dir, dataset=args.dataset, data_root=None)
-        data_root = Path(ds['root'])
-        held_out = set(ds.get('held_out') or ())
-        dataset_name = ds['name']
+    cfg, cfg_dir = read_config(args.config)
+    ds = resolve_dataset(cfg, cfg_dir, name=args.dataset, root=args.data_root)
+    data_root = Path(ds['root'])
+    held_out = set(ds.get('held_out') or ())
+    dataset_name = ds['name']
 
     progct_run = Path(args.progct_run)
     available = sorted(p.name for p in progct_run.iterdir() if p.is_dir() and (p / 'edges.npz').is_file())

@@ -223,10 +223,13 @@ class HuggingFaceVLMBackend:
         device_map = 'auto' if device in ('auto', 'cuda') and torch.cuda.is_available() else None
 
         model = None
-        for cls_name in ('AutoModelForImageTextToText', 'AutoModelForVision2Seq'):
+        errors = []
+        for cls_name in ('AutoModelForImageTextToText', 'AutoModelForVision2Seq', 'Qwen2_5_VLForConditionalGeneration'):
             try:
                 import transformers
-                cls = getattr(transformers, cls_name)
+                cls = getattr(transformers, cls_name, None)
+                if cls is None:
+                    continue
                 model = cls.from_pretrained(
                     model_name_or_path,
                     torch_dtype=dtype,
@@ -234,10 +237,11 @@ class HuggingFaceVLMBackend:
                     trust_remote_code=True,
                 )
                 break
-            except Exception:
-                continue
+            except Exception as exc:
+                errors.append(f'{cls_name}: {exc}')
         if model is None:
-            raise RuntimeError(f'Could not load multimodal model {model_name_or_path!r} via transformers')
+            detail = '; '.join(errors) or 'no compatible model class found'
+            raise RuntimeError(f'Could not load multimodal model {model_name_or_path!r} via transformers ({detail})')
 
         if device_map is None and device not in ('auto', None):
             model = model.to(device)
@@ -263,15 +267,24 @@ class HuggingFaceVLMBackend:
                     content_list.append(dict(type='text', text=item['text']))
             hf_messages.append(dict(role=msg['role'], content=content_list))
 
-        prompt_text = self.processor.apply_chat_template(
-            hf_messages, tokenize=False, add_generation_prompt=True
-        )
-        inputs = self.processor(
-            text=[prompt_text],
-            images=pil_images if pil_images else None,
-            padding=True,
-            return_tensors='pt',
-        )
+        try:
+            inputs = self.processor.apply_chat_template(
+                hf_messages,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+                return_tensors='pt',
+            )
+        except Exception:
+            prompt_text = self.processor.apply_chat_template(
+                hf_messages, tokenize=False, add_generation_prompt=True
+            )
+            inputs = self.processor(
+                text=[prompt_text],
+                images=pil_images if pil_images else None,
+                padding=True,
+                return_tensors='pt',
+            )
         target_device = next(self.model.parameters()).device
         inputs = {k: (v.to(target_device) if hasattr(v, 'to') else v) for k, v in inputs.items()}
 

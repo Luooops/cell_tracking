@@ -148,6 +148,47 @@ class TestAgenticMergeAndRun(unittest.TestCase):
             merged_well = load_well(out_dir, data_dir, 's01')
             self.assertEqual(merged_well['division']['true_positives'], 1)
 
+    def test_dataset_flag_and_exclude_held_out_via_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, run_parent = _write_synthetic_ctc_and_run(root)
+            _add_gt_track_table(data_dir)
+            cfg_path = root / 'config.json'
+            cfg_path.write_text(json.dumps({
+                'dataset': 'synth_ds',
+                'data_dir': str(root),
+                'output_root': str(root / 'outputs'),
+                'datasets': {
+                    'synth_ds': {
+                        'root': str(data_dir),
+                        'test_wells': ['s01'],
+                    }
+                },
+            }), encoding='utf-8')
+
+            # Without --exclude-held-out, --dataset resolves synth_ds and runs s01
+            out_dir = root / 'ds_out'
+            rc = agentic_main([
+                '--config', str(cfg_path),
+                '--dataset', 'synth_ds',
+                '--progct-run', str(run_parent),
+                '--output-root', str(out_dir),
+                '--backend', 'heuristic',
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((out_dir / 's01' / 'instance_tracks.csv').is_file())
+
+            # With --exclude-held-out, s01 is filtered out and raises ValueError (no non-held-out wells left)
+            with self.assertRaises(ValueError):
+                agentic_main([
+                    '--config', str(cfg_path),
+                    '--dataset', 'synth_ds',
+                    '--progct-run', str(run_parent),
+                    '--output-root', str(root / 'ds_excluded'),
+                    '--backend', 'heuristic',
+                    '--exclude-held-out',
+                ])
+
 
 if __name__ == '__main__':
     unittest.main()
