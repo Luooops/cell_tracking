@@ -10,8 +10,10 @@ import torch.nn as nn
 
 from models.agentic_tracking.reward import VerifiableWellGT, build_well_training_events, score_episode
 from models.agentic_tracking.rl_train import (
+    TrainableVLMPolicy,
     collect_leak_free_training_pool,
     compute_grpo_advantages,
+    extend_inputs_for_scoring,
     main as rl_main,
     schulman_kl_from_logps,
     sequence_token_logprobs,
@@ -219,6 +221,69 @@ class TestAgenticRLVR(unittest.TestCase):
             self.assertTrue((out_dir / 'train_summary.json').is_file())
             lines = (out_dir / 'train_log.jsonl').read_text(encoding='utf-8').strip().splitlines()
             self.assertEqual(len(lines), 8)
+
+    def test_extend_inputs_for_scoring_pads_mm_token_type_ids_and_runs_accumulate(self):
+        prompt_len, gen_len = 1106, 26
+        cpu_in = {
+            'input_ids': torch.ones((1, prompt_len), dtype=torch.long),
+            'attention_mask': torch.ones((1, prompt_len), dtype=torch.long),
+            'mm_token_type_ids': torch.cat([torch.zeros((1, 100), dtype=torch.long),
+                                            torch.ones((1, 256), dtype=torch.long),
+                                            torch.zeros((1, 750), dtype=torch.long)], dim=1),
+            'position_ids': torch.arange(prompt_len).unsqueeze(0),
+            'pixel_values': torch.randn(256, 16),
+            'image_grid_thw': torch.tensor([[1, 16, 16]], dtype=torch.long),
+        }
+        gen_ids = torch.full((1, gen_len), 2, dtype=torch.long)
+        fwd = extend_inputs_for_scoring(cpu_in, gen_ids, torch.device('cpu'))
+
+        self.assertEqual(fwd['input_ids'].shape, (1, prompt_len + gen_len))
+        self.assertEqual(fwd['attention_mask'].shape, (1, prompt_len + gen_len))
+        self.assertEqual(fwd['mm_token_type_ids'].shape, (1, prompt_len + gen_len))
+        self.assertNotIn('position_ids', fwd)
+        self.assertEqual(fwd['pixel_values'].shape, (256, 16))
+        self.assertEqual(fwd['image_grid_thw'].shape, (1, 3))
+        # Exact indexing check executed inside Qwen2.5-VL get_rope_index:
+        indexed = fwd['mm_token_type_ids'][0][fwd['attention_mask'][0].bool()]
+        self.assertEqual(indexed.shape[0], prompt_len + gen_len)
+        self.assertTrue(torch.all(fwd['mm_token_type_ids'][0, prompt_len:] == 0))
+
+        # Also exercise TrainableVLMPolicy.accumulate_trajectory_gradients directly with a Qwen-like mock model
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        class _MockQwenPeft(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(use_cache=False)
+                self.emb = nn.Embedding(8, 16)
+                self.head = nn.Linear(16, 8)
+                self._adapter_off = False
+
+            @contextmanager
+            def disable_adapter(self):
+                self._adapter_off = True
+                try:
+                    yield
+                finally:
+                    self._adapter_off = False
+
+            def forward(self, input_ids, attention_mask, mm_token_type_ids, pixel_values=None, image_grid_thw=None):
+                # Reproduces Qwen2_5_VLModel.get_rope_index shape check
+                _ = mm_token_type_ids[0][attention_mask[0].bool()]
+                h = self.emb(input_ids % 8)
+                logits = self.head(h) * (0.5 if self._adapter_off else 1.0)
+                return SimpleNamespace(logits=logits)
+
+        pol = TrainableVLMPolicy.__new__(TrainableVLMPolicy)
+        pol.torch = torch
+        pol.model = _MockQwenPeft()
+        loss_val, kl_val = pol.accumulate_trajectory_gradients(
+            turns=[(cpu_in, gen_ids)], advantage=1.25, group_size=4, grad_accum=1, kl_beta=0.02
+        )
+        self.assertTrue(np.isfinite(loss_val))
+        self.assertGreaterEqual(kl_val, 0.0)
+        self.assertIsNotNone(pol.model.head.weight.grad)
 
 
 if __name__ == '__main__':

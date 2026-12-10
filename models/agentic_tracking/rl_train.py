@@ -138,6 +138,35 @@ def schulman_kl_from_logps(cur_logp, ref_logp, clamp_range=5.0):
     return torch.exp(diff) - diff - 1.0
 
 
+def extend_inputs_for_scoring(cpu_in, gen_ids, device):
+    """Extend prompt-only processor outputs with `gen_ids` for teacher-forced log-prob scoring.
+    Pads [B, prompt_len] token-aligned masks/type-ids (`attention_mask`, `mm_token_type_ids`, `token_type_ids`) so
+    multimodal RoPE indexers (e.g. Qwen2.5-VL `get_rope_index`, Gemma 3/4) see matching sequence lengths, drops stale
+    prompt-only `position_ids` / `cache_position`, and preserves vision tensors (`pixel_values`, `image_grid_thw`)."""
+    import torch
+    prompt_len = int(cpu_in['input_ids'].shape[1])
+    batch_size, gen_len = int(gen_ids.shape[0]), int(gen_ids.shape[1])
+    fwd = {}
+    for k, v in cpu_in.items():
+        if k in ('position_ids', 'cache_position', 'past_key_values'):
+            continue
+        if k == 'input_ids':
+            fwd[k] = torch.cat([v, gen_ids], dim=1).to(device)
+        elif k == 'attention_mask':
+            ext = torch.ones((batch_size, gen_len), dtype=v.dtype, device=v.device)
+            fwd[k] = torch.cat([v, ext], dim=1).to(device)
+        elif k in ('mm_token_type_ids', 'token_type_ids'):
+            ext = torch.zeros((batch_size, gen_len), dtype=v.dtype, device=v.device)
+            fwd[k] = torch.cat([v, ext], dim=1).to(device)
+        elif hasattr(v, 'shape') and v.ndim == 2 and v.shape[0] == batch_size and v.shape[1] == prompt_len \
+                and k not in ('pixel_values', 'image_grid_thw', 'video_grid_thw', 'image_sizes'):
+            ext = torch.zeros((batch_size, gen_len), dtype=v.dtype, device=v.device)
+            fwd[k] = torch.cat([v, ext], dim=1).to(device)
+        else:
+            fwd[k] = v.to(device) if hasattr(v, 'to') else v
+    return fwd
+
+
 def sequence_token_logprobs(logits, full_input_ids, prompt_len):
     """Extract per-token log-probabilities of generated assistant tokens full_input_ids[:, prompt_len:].
     logits: [1, L_total, V], full_input_ids: [1, L_total]. -> [L_gen] tensor."""
@@ -199,7 +228,10 @@ class TrainableVLMPolicy:
                 except NotImplementedError:
                     pass
         if hasattr(base_model, 'gradient_checkpointing_enable'):
-            base_model.gradient_checkpointing_enable()
+            try:
+                base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+            except TypeError:
+                base_model.gradient_checkpointing_enable()
 
         lora_cfg = LoraConfig(
             r=int(lora_r),
@@ -300,13 +332,7 @@ class TrainableVLMPolicy:
         kl_sum = 0.0
         for cpu_in, gen_ids in turns:
             prompt_len = int(cpu_in['input_ids'].shape[1])
-            full_ids = torch.cat([cpu_in['input_ids'], gen_ids], dim=1)
-            full_mask = torch.cat([cpu_in['attention_mask'], torch.ones_like(gen_ids)], dim=1)
-
-            fwd_kwargs = {k: (v.to(dev) if hasattr(v, 'to') else v)
-                          for k, v in cpu_in.items() if k not in ('input_ids', 'attention_mask')}
-            fwd_kwargs['input_ids'] = full_ids.to(dev)
-            fwd_kwargs['attention_mask'] = full_mask.to(dev)
+            fwd_kwargs = extend_inputs_for_scoring(cpu_in, gen_ids, dev)
 
             with torch.no_grad(), self.model.disable_adapter():
                 ref_out = self.model(**fwd_kwargs)
