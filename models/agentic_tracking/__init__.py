@@ -5,16 +5,17 @@ System-1 / System-2 cell tracking built on top of ProGCT (models/gnn_bayesian, u
 video and flags the small fraction of uncertain local events; a visual tool-use agent inspects only those events with
 multi-frame crops, local graph context and on-demand ROI re-segmentation, trained with verifiable tracking rewards.
 
-Implemented modules (Step 1-2):
+Implemented modules (Step 1-3):
     router.py    dataset-agnostic uncertainty routing from ProGCT outputs (hesitant divisions, uncertain links,
-                 internal track terminations) into self-contained local events
-    tools.py     visual and graph tools callable by the agent (multi-frame crop rendering, predecessor/competitor
-                 lookup, on-demand ROI re-segmentation)
-    agent.py     step-bounded tool-use loop backed by a local open-weight vision-language model or heuristic baseline
+                 internal track terminations with orphan starts) into self-contained local events
+    tools.py     fast NumPy/PIL multi-frame crop rendering, predecessor/competitor lookup, and on-demand ROI
+                 re-segmentation tools
+    agent.py     step-bounded tool-use loop backed by a local open-weight vision-language model (+ optional LoRA) or
+                 heuristic baseline
     merge.py     conflict-free DAG integration of agent decisions back into global tracking outputs
                  (instance_tracks.csv, lineage.json, edges.npz, merge_report.json)
+    reward.py    verifiable local CTC AOGM / division rewards, tool-mismatch & timeout penalties, and domain-hesitation
+                 boundary event construction
+    rl_train.py  leak-free training data preparation (prep-dnn) and multi-turn tool-use LoRA GRPO trainer
     run.py       CLI entry point for routing, tool-use inference and global merge
-
-Next stage (Step 3):
-    rl_train.py  reinforcement learning with verifiable rewards (local AOGM / division gain minus tool-call cost)
 """

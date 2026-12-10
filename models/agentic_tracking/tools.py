@@ -132,11 +132,9 @@ class VideoWorkspace:
 
     def inspect_temporal_crop(self, center_frame, center_xy, tagged_labels_by_frame=None, half_window=1,
                               crop_radius=64, contrast_clip=(1.0, 99.5), crosshairs_by_frame=None, out_path=None):
-        """Render a 2-row x K-column multi-frame crop (top: raw fluorescence; bottom: contours + tags).
+        """Render a fast 2-row x K-column multi-frame crop via NumPy + PIL (top: raw fluorescence; bottom: contours + tags).
         tagged_labels_by_frame: {frame: [(label, tag_str, hex_color), ...]}."""
-        import matplotlib
-        matplotlib.use('Agg')
-        import matplotlib.pyplot as plt
+        from PIL import Image, ImageDraw
 
         tagged_labels_by_frame = tagged_labels_by_frame or {}
         crosshairs_by_frame = crosshairs_by_frame or {}
@@ -155,19 +153,23 @@ class VideoWorkspace:
             hi_val = lo_val + 1.0
         norm_crops = [np.clip((rc - lo_val) / (hi_val - lo_val), 0.0, 1.0) for rc in raw_crops]
 
+        ch, cw = raw_crops[0].shape
+        scale = max(1, min(4, int(round(192.0 / max(ch, cw, 1)))))
+        th, tw = ch * scale, cw * scale
+        pad, header_h = 4, 18
         k = len(frames_shown)
-        fig, axes = plt.subplots(2, k, figsize=(2.2 * k, 4.4), squeeze=False)
-        fig.patch.set_facecolor('#111111')
+        canvas_w = k * tw + (k + 1) * pad
+        canvas_h = header_h + 2 * th + 3 * pad
 
+        canvas = np.full((canvas_h, canvas_w, 3), 17, dtype=np.uint8)
         nb_rgb = _hex_to_rgb(NEIGHBOUR_COLOR)
-        for col, (f, gray, msk) in enumerate(zip(frames_shown, norm_crops, mask_crops)):
-            ax_top, ax_bot = axes[0, col], axes[1, col]
-            rgb_top = np.repeat(gray[:, :, None], 3, axis=2)
-            ax_top.imshow(rgb_top, interpolation='nearest')
-            ax_top.set_title(f't = {f}', color='white', fontsize=9, pad=4)
-            ax_top.axis('off')
+        text_overlays = []
+        crosshair_overlays = []
 
+        for col, (f, gray, msk) in enumerate(zip(frames_shown, norm_crops, mask_crops)):
+            rgb_top = np.repeat(gray[:, :, None], 3, axis=2)
             rgb_bot = rgb_top.copy() * 0.85
+
             tagged = {int(lbl): (tag, color) for lbl, tag, color in tagged_labels_by_frame.get(f, ())}
             for lbl in np.unique(msk):
                 lbl = int(lbl)
@@ -179,29 +181,53 @@ class VideoWorkspace:
                 else:
                     rgb_bot[edge] = 0.5 * rgb_bot[edge] + 0.5 * nb_rgb
 
-            ax_bot.imshow(rgb_bot, interpolation='nearest')
+            top_u8 = np.clip(rgb_top * 255.0, 0, 255).astype(np.uint8)
+            bot_u8 = np.clip(rgb_bot * 255.0, 0, 255).astype(np.uint8)
+            if scale > 1:
+                top_u8 = np.repeat(np.repeat(top_u8, scale, axis=0), scale, axis=1)
+                bot_u8 = np.repeat(np.repeat(bot_u8, scale, axis=0), scale, axis=1)
+
+            x_off = pad + col * (tw + pad)
+            y_top = header_h + pad
+            y_bot = header_h + 2 * pad + th
+            canvas[y_top:y_top + th, x_off:x_off + tw] = top_u8
+            canvas[y_bot:y_bot + th, x_off:x_off + tw] = bot_u8
+
+            text_overlays.append((x_off + 4, 3, f't = {f}', (235, 235, 235), False))
             for lbl, (tag, color) in tagged.items():
                 ys, xs = np.nonzero(msk == lbl)
                 if xs.size:
-                    ax_bot.text(
-                        float(xs.mean()), max(4.0, float(ys.min()) - 2.0), tag,
-                        color=color, fontsize=8, fontweight='bold', ha='center', va='bottom',
-                        bbox=dict(boxstyle='round,pad=0.12', facecolor='black', alpha=0.65, edgecolor='none'),
-                    )
-            for px, py in crosshairs_by_frame.get(f, ()):
-                lx, ly = float(px) - x0, float(py) - y0
-                if 0 <= lx < (x1 - x0) and 0 <= ly < (y1 - y0):
-                    ax_bot.plot([lx], [ly], marker='+', markersize=9, markeredgewidth=1.5, color='#FF595E')
-            ax_bot.axis('off')
+                    tx = x_off + int(round(float(xs.mean()) * scale))
+                    ty = y_bot + max(2, int(round(float(ys.min()) * scale)) - 12)
+                    rgb_tuple = tuple(int(round(v * 255)) for v in _hex_to_rgb(color))
+                    text_overlays.append((tx, ty, str(tag), rgb_tuple, True))
 
-        fig.subplots_adjust(left=0.01, right=0.99, top=0.91, bottom=0.02, wspace=0.04, hspace=0.04)
+            for px, py in crosshairs_by_frame.get(f, ()):
+                lx, ly = (float(px) - x0) * scale, (float(py) - y0) * scale
+                if 0 <= lx < tw and 0 <= ly < th:
+                    crosshair_overlays.append((x_off + int(round(lx)), y_bot + int(round(ly))))
+
+        pil_img = Image.fromarray(canvas)
+        draw = ImageDraw.Draw(pil_img)
+        for tx, ty, label_str, rgb_tuple, boxed in text_overlays:
+            if boxed:
+                w_est = max(12, 7 * len(label_str))
+                bx0 = max(0, tx - w_est // 2 - 2)
+                by0 = max(0, ty - 1)
+                draw.rectangle([bx0, by0, bx0 + w_est + 3, by0 + 12], fill=(10, 10, 10))
+                draw.text((bx0 + 2, by0 + 1), label_str, fill=rgb_tuple)
+            else:
+                draw.text((tx, ty), label_str, fill=rgb_tuple)
+
+        for cx_px, cy_px in crosshair_overlays:
+            draw.line([(cx_px - 4, cy_px), (cx_px + 4, cy_px)], fill=(255, 89, 94), width=2)
+            draw.line([(cx_px, cy_px - 4), (cx_px, cy_px + 4)], fill=(255, 89, 94), width=2)
+
         if out_path is not None:
             out_path = Path(out_path)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
-        fig.canvas.draw()
-        image_rgb = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
-        plt.close(fig)
+            pil_img.save(out_path)
+        image_rgb = np.asarray(pil_img)
 
         return dict(
             frames_shown=frames_shown,

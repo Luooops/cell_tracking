@@ -1,0 +1,225 @@
+"""Unit tests for models/agentic_tracking/{reward,rl_train}.py on synthetic temporary CTC training data."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from models.agentic_tracking.reward import VerifiableWellGT, build_well_training_events, score_episode
+from models.agentic_tracking.rl_train import (
+    collect_leak_free_training_pool,
+    compute_grpo_advantages,
+    main as rl_main,
+    schulman_kl_from_logps,
+    sequence_token_logprobs,
+)
+from models.agentic_tracking.router import route_well
+from tests.gnn_tracking.test_gnn_agentic_merge_run import _add_gt_track_table
+from tests.gnn_tracking.test_gnn_agentic_router_tools import _write_synthetic_ctc_and_run
+
+
+class _TinyTrainablePolicy:
+    """Lightweight PyTorch causal-token policy exercising the exact GRPO logprob + Schulman KL + backward loop."""
+    ACTIONS = (
+        '{"decision": "DIVIDE", "targets": ["C1", "C2"], "reason": "split"}',
+        '{"decision": "LINK", "targets": ["O1"], "reason": "bridge"}',
+        '{"decision": "KEEP_PROGCT", "targets": [], "reason": "keep"}',
+        '{"tool": "resegment_roi", "frame_offset": 1}',
+    )
+
+    def __init__(self, seed=0):
+        torch.manual_seed(seed)
+        self.rng = np.random.default_rng(seed)
+        # Vocab size 8: prompt tokens 0..3, action tokens 4..7
+        self.model = nn.Linear(8, 8, bias=True)
+        self.ref_weight = self.model.weight.detach().clone()
+        self.ref_bias = self.model.bias.detach().clone()
+        self._turns = None
+
+    def start_rollout_recording(self):
+        self._turns = []
+
+    def pop_recorded_turns(self):
+        out = self._turns or []
+        self._turns = None
+        return out
+
+    def _ctx_token(self, event):
+        return {'division_candidate': 1, 'track_termination': 2, 'link_candidate': 3}.get(event['kind'], 0)
+
+    def _logits(self, input_ids, use_ref=False):
+        x = torch.nn.functional.one_hot(input_ids, num_classes=8).float()
+        if use_ref:
+            return torch.nn.functional.linear(x, self.ref_weight, self.ref_bias)
+        return self.model(x)
+
+    def __call__(self, messages, event, step_idx, max_steps):
+        ctx = self._ctx_token(event)
+        prompt_ids = torch.tensor([[0, ctx]], dtype=torch.long)
+        with torch.no_grad():
+            logits = self._logits(prompt_ids)[0, -1, 4:8]
+            probs = torch.softmax(logits, dim=-1).numpy()
+        choice = int(self.rng.choice(4, p=probs))
+        gen_ids = torch.tensor([[4 + choice]], dtype=torch.long)
+        if self._turns is not None:
+            self._turns.append(({'input_ids': prompt_ids, 'attention_mask': torch.ones_like(prompt_ids)}, gen_ids))
+        # On step 1 after calling tool 3, emit a terminal decision so multi-turn rollouts are also tested
+        if choice == 3 and step_idx > 0:
+            choice = 2
+        return self.ACTIONS[choice]
+
+    def accumulate_trajectory_gradients(self, turns, advantage, group_size, grad_accum, kl_beta=0.02):
+        total_tokens = sum(int(g.shape[1]) for _, g in turns)
+        scale = 1.0 / float(max(1, group_size) * max(1, grad_accum) * max(1, total_tokens))
+        loss_sum, kl_sum = 0.0, 0.0
+        for cpu_in, gen_ids in turns:
+            prompt_len = int(cpu_in['input_ids'].shape[1])
+            full_ids = torch.cat([cpu_in['input_ids'], gen_ids], dim=1)
+            with torch.no_grad():
+                ref_lp = sequence_token_logprobs(self._logits(full_ids, use_ref=True), full_ids, prompt_len)
+            cur_lp = sequence_token_logprobs(self._logits(full_ids, use_ref=False), full_ids, prompt_len)
+            kl_tok = schulman_kl_from_logps(cur_lp, ref_lp)
+            loss = scale * (-float(advantage) * cur_lp + float(kl_beta) * kl_tok).sum()
+            loss.backward()
+            loss_sum += float(loss.detach())
+            kl_sum += float(kl_tok.detach().mean())
+        return loss_sum, kl_sum / max(1, len(turns))
+
+    def save_lora(self, save_dir):
+        save_dir = Path(save_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(self.model.state_dict(), save_dir / 'adapter_model.pt')
+        (save_dir / 'adapter_config.json').write_text(json.dumps({'mock_lora': True}), encoding='utf-8')
+
+
+class TestAgenticRLVR(unittest.TestCase):
+    def test_verifiable_reward_matches_aogm_division_gap_and_tool_penalties(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, run_parent = _write_synthetic_ctc_and_run(root)
+            _add_gt_track_table(data_dir)
+
+            well_gt = VerifiableWellGT(data_dir, 's01', run_parent / 's01')
+            routed = route_well(run_parent / 's01', data_root=data_dir, well='s01')
+            div_ev = [e for e in routed['events'] if e['kind'] == 'division_candidate'][0]
+            term_ev = [e for e in routed['events'] if e['kind'] == 'track_termination'][0]
+            link_ev = [e for e in routed['events'] if e['kind'] == 'link_candidate'][0]
+
+            # 1) Recovering missed true division 1 -> (2, 3) over 1-branch continuation (0.5 -> 4.0 => +3.5)
+            r_div = score_episode(
+                well_gt, div_ev,
+                resolved=dict(action='DIVIDE', target_nodes=[(2, 2), (2, 3)], reason='ok'),
+                trace=dict(steps=[dict(tool='extend_temporal_view'), dict(decision='DIVIDE')]),
+            )
+            self.assertEqual(r_div['track_gain'], 3.5)
+            self.assertAlmostEqual(r_div['total'], 3.45)
+
+            # 2) KEEP_PROGCT in 1 step = 0.0; mismatched resegment_roi on g=1 link = -0.30; timeout = -1.0
+            r_keep = score_episode(
+                well_gt, link_ev,
+                resolved=dict(action='KEEP_PROGCT', target_nodes=[], reason='ok'),
+                trace=dict(steps=[dict(decision='KEEP_PROGCT')]),
+            )
+            self.assertEqual(r_keep['total'], 0.0)
+
+            r_mismatch = score_episode(
+                well_gt, link_ev,
+                resolved=dict(action='KEEP_PROGCT', target_nodes=[], reason='ok'),
+                trace=dict(steps=[dict(tool='resegment_roi'), dict(decision='KEEP_PROGCT')]),
+            )
+            self.assertAlmostEqual(r_mismatch['total'], -0.30)
+            self.assertEqual(r_mismatch['mismatched_tools'], 1)
+
+            r_timeout = score_episode(
+                well_gt, link_ev,
+                resolved=dict(action='KEEP_PROGCT', target_nodes=[], reason='fallback_no_valid_decision'),
+                trace=dict(steps=[dict(tool='query_graph_context'), dict(error='tool_called_on_final_step')]),
+            )
+            self.assertTrue(r_timeout['timed_out'])
+            self.assertAlmostEqual(r_timeout['total'], -1.05)
+
+            # 3) Hallucinating a false division on non-dividing cell 3 at frame 2 gets <= -3.5 track_gain
+            r_false_div = score_episode(
+                well_gt, link_ev,
+                resolved=dict(action='DIVIDE', target_nodes=[(3, 3), (3, 4)], reason='bad'),
+                trace=dict(steps=[dict(decision='DIVIDE')]),
+            )
+            self.assertLessEqual(r_false_div['track_gain'], -5.0)
+
+            # 4) Bridging true g=3 gap (1, 5) -> (4, 6) gives +1.5 track_gain
+            r_bridge = score_episode(
+                well_gt, term_ev,
+                resolved=dict(action='LINK', target_nodes=[(4, 6)], reason='gap'),
+                trace=dict(steps=[dict(tool='resegment_roi'), dict(decision='LINK')]),
+            )
+            self.assertEqual(r_bridge['track_gain'], 1.5)
+            self.assertAlmostEqual(r_bridge['total'], 1.45)
+
+    def test_leakage_guards_reject_held_out_wells_and_hela(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, run_parent = _write_synthetic_ctc_and_run(root)
+            _add_gt_track_table(data_dir)
+            cfg_path = root / 'config.json'
+            cfg_path.write_text(json.dumps({
+                'dataset': 'synth_ds',
+                'data_dir': str(root),
+                'output_root': str(root / 'outputs'),
+                'datasets': {
+                    'synth_ds': {'root': str(data_dir), 'test_wells': ['s01']},
+                    'Fluo-N2DL-HeLa': {'root': str(data_dir)},
+                },
+            }), encoding='utf-8')
+
+            with self.assertRaises(ValueError):
+                collect_leak_free_training_pool([f'Fluo-N2DL-HeLa:{run_parent}'], config_path=cfg_path)
+
+            with self.assertRaises(ValueError):
+                collect_leak_free_training_pool([f'synth_ds:{run_parent}:s01'], config_path=cfg_path)
+
+    def test_grpo_train_loop_updates_policy_and_writes_adapter(self):
+        adv, flat = compute_grpo_advantages([1.0, 1.0, 1.0, 1.0])
+        self.assertTrue(flat)
+        self.assertTrue(np.allclose(adv, 0.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, run_parent = _write_synthetic_ctc_and_run(root)
+            _add_gt_track_table(data_dir)
+            cfg_path = root / 'config.json'
+            cfg_path.write_text(json.dumps({
+                'dataset': 'train_ds',
+                'data_dir': str(root),
+                'output_root': str(root / 'outputs'),
+                'datasets': {'train_ds': {'root': str(data_dir), 'test_wells': []}},
+            }), encoding='utf-8')
+
+            _, evs = build_well_training_events(data_dir, 's01', run_parent / 's01', augment_divisions=True)
+            self.assertGreaterEqual(len(evs), 3)
+
+            policy = _TinyTrainablePolicy(seed=42)
+            w_before = policy.model.weight.detach().clone()
+            out_dir = root / 'grpo_out'
+            rc = rl_main([
+                'train',
+                '--config', str(cfg_path),
+                '--train-source', f'train_ds:{run_parent}:s01',
+                '--output-root', str(out_dir),
+                '--episodes', '8',
+                '--group-size', '4',
+                '--grad-accum', '2',
+                '--lr', '5e-2',
+            ], policy_override=policy)
+            self.assertEqual(rc, 0)
+            self.assertFalse(torch.allclose(w_before, policy.model.weight.detach()))
+            self.assertTrue((out_dir / 'lora_adapter' / 'adapter_config.json').is_file())
+            self.assertTrue((out_dir / 'train_summary.json').is_file())
+            lines = (out_dir / 'train_log.jsonl').read_text(encoding='utf-8').strip().splitlines()
+            self.assertEqual(len(lines), 8)
+
+
+if __name__ == '__main__':
+    unittest.main()

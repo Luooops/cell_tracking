@@ -43,6 +43,7 @@ class RouterConfig:
     border_gate_factor: float = 0.5
     min_border_px: float = 24.0
     max_reseg_gap: int = 4
+    skip_empty_terminations: bool = True
     max_events_per_kind: int | None = None
 
 
@@ -330,6 +331,8 @@ def route_well(well_run_dir, data_root=None, well=None, config=RouterConfig()):
                         area_ratio=round(float(st['area']) / src_area, 3),
                     ))
         orphans.sort(key=lambda o: (o['gap'], o['distance'], o['label']))
+        if config.skip_empty_terminations and not orphans:
+            continue
         priority = (1.0 if orphans else 0.0) + min(len(obs), 5) * 0.1
         term_events.append(dict(
             event_id=f'term_t{t_end:04d}_s{int(end_det["instance_id"])}',
