@@ -141,8 +141,18 @@ def _agent_assignment(event, resolved):
     return base_mode, base_targets, -0.5
 
 
-def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_penalty=0.25, timeout_penalty=1.0):
-    """Compute the verifiable scalar reward and diagnostic breakdown for one agent rollout."""
+def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_penalty=0.30, timeout_penalty=1.0,
+                  verify_bonus=0.20, unverified_override_penalty=0.40):
+    """Compute the verifiable scalar reward and diagnostic breakdown for one agent rollout.
+
+    Verification-gated tool shaping:
+      - `link_candidate` encourages fast 1-step KEEP_PROGCT (`-tool_cost` per tool call; `-mismatch_penalty` extra if
+        `resegment_roi` is called on adjacent g=1 edges).
+      - `division_candidate` rewards 2-step visual verification (`extend_temporal_view` -> valid terminal decision:
+        `+verify_bonus`, first tool free) and penalizes blind 1-step overrides (`-unverified_override_penalty`).
+      - `track_termination` rewards 2-step gap-signal verification (`resegment_roi` -> valid terminal decision:
+        `+verify_bonus`, first tool free) and penalizes blind 1-step gap bridges (`-unverified_override_penalty`).
+    """
     src_node = (int(event['frame']), int(event['src_label']))
     if not well_gt.is_verifiable_source(src_node):
         return dict(verifiable=False, total=0.0, track_gain=0.0, tool_reward=0.0)
@@ -154,21 +164,40 @@ def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_pena
     u_agent = well_gt.assignment_utility(src_node, ag_mode, ag_targets)
     track_gain = float(u_agent - u_base + invalid_pen)
 
+    timed_out = resolved.get('reason') == 'fallback_no_valid_decision'
+    overrode = (ag_mode != base_mode) or (set(ag_targets) != set(base_targets))
+
     tool_reward = 0.0
     n_tools = 0
     mismatched_tools = 0
+    tools_used = []
     for st in trace.get('steps', ()):
         if 'tool' in st:
             n_tools += 1
-            tool_reward -= float(tool_cost)
             tname = st['tool']
+            tools_used.append(tname)
             if tname == 'resegment_roi' and event['kind'] != 'track_termination' and int(event.get('g', 1)) == 1:
                 mismatched_tools += 1
-                tool_reward -= float(mismatch_penalty)
+                tool_reward -= float(tool_cost) + float(mismatch_penalty)
+            elif event['kind'] == 'link_candidate':
+                tool_reward -= float(tool_cost)
+            elif n_tools > 1:
+                tool_reward -= float(tool_cost)
             if isinstance(st.get('result'), dict) and 'error' in st['result']:
                 tool_reward -= 0.15
 
-    timed_out = resolved.get('reason') == 'fallback_no_valid_decision'
+    verified = False
+    if event['kind'] == 'division_candidate':
+        verified = 'extend_temporal_view' in tools_used
+    elif event['kind'] == 'track_termination':
+        verified = 'resegment_roi' in tools_used
+
+    if not timed_out and invalid_pen == 0.0:
+        if verified and mismatched_tools == 0:
+            tool_reward += float(verify_bonus)
+        elif overrode and event['kind'] in ('division_candidate', 'track_termination') and not verified:
+            tool_reward -= float(unverified_override_penalty)
+
     if timed_out:
         tool_reward -= float(timeout_penalty)
 
@@ -182,6 +211,7 @@ def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_pena
         u_agent=round(u_agent, 4),
         n_tools=n_tools,
         mismatched_tools=mismatched_tools,
+        verified=bool(verified),
         timed_out=bool(timed_out),
     )
 
@@ -334,8 +364,11 @@ def build_well_training_events(data_root, well, well_run_dir, router_cfg=RouterC
             if len(close_idxs) >= 2:
                 neg_candidates.append((t, sl, src_det, close_idxs))
 
-    if pos_aug and neg_candidates:
-        n_neg = min(len(neg_candidates), len(pos_aug))
+    # Also sample crowded non-dividing hard negatives from division-free training videos (e.g. ScriptaLive) so the VLM
+    # practices rejecting false divisions across diverse nuclear morphologies, not only on dividing datasets.
+    neg_quota = len(pos_aug) if pos_aug else min(len(neg_candidates), 24)
+    if neg_quota > 0 and neg_candidates:
+        n_neg = min(len(neg_candidates), neg_quota)
         picked_neg = [neg_candidates[k] for k in rng.choice(len(neg_candidates), size=n_neg, replace=False)]
         for t, sl, src_det, idxs in picked_neg:
             src_area = max(float(src_det['area']), 1.0)

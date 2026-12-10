@@ -230,12 +230,20 @@ class HuggingFaceVLMBackend:
                 cls = getattr(transformers, cls_name, None)
                 if cls is None:
                     continue
-                model = cls.from_pretrained(
-                    model_name_or_path,
-                    torch_dtype=dtype,
-                    device_map=device_map,
-                    trust_remote_code=True,
-                )
+                try:
+                    model = cls.from_pretrained(
+                        model_name_or_path,
+                        dtype=dtype,
+                        device_map=device_map,
+                        trust_remote_code=True,
+                    )
+                except TypeError:
+                    model = cls.from_pretrained(
+                        model_name_or_path,
+                        torch_dtype=dtype,
+                        device_map=device_map,
+                        trust_remote_code=True,
+                    )
                 break
             except Exception as exc:
                 errors.append(f'{cls_name}: {exc}')
@@ -248,6 +256,8 @@ class HuggingFaceVLMBackend:
         if lora_path is not None:
             from peft import PeftModel
             model = PeftModel.from_pretrained(model, str(lora_path))
+            if hasattr(model, 'merge_and_unload'):
+                model = model.merge_and_unload()
         self.model = model.eval()
 
     def __call__(self, messages, event, step_idx, max_steps):

@@ -121,13 +121,16 @@ def sample_balanced_curriculum(pool_by_kind, n_episodes, seed=0):
     return schedule
 
 
-def compute_grpo_advantages(rewards, eps=1e-4):
-    """Group-normalized advantages A_i = (r_i - mean(r)) / (std(r) + eps); returns (advantages, is_flat)."""
+def compute_grpo_advantages(rewards, min_std=0.5, eps=1e-4):
+    """Group-normalized advantages A_i = (r_i - mean(r)) / max(std(r), min_std).
+    Flooring the denominator at `min_std` prevents tiny tool-fee differences (e.g. 0.05) on tied-accuracy groups from
+    being amplified 40x into +-1.0 advantages and collapsing tool usage."""
     r = np.asarray(rewards, dtype=np.float64)
     std = float(r.std())
     if std < 1e-5:
         return np.zeros_like(r), True
-    adv = (r - float(r.mean())) / (std + eps)
+    denom = max(std, float(min_std)) + eps
+    adv = (r - float(r.mean())) / denom
     return adv, False
 
 
@@ -204,12 +207,20 @@ class TrainableVLMPolicy:
                 cls = getattr(transformers, cls_name, None)
                 if cls is None:
                     continue
-                base_model = cls.from_pretrained(
-                    model_name_or_path,
-                    torch_dtype=dtype,
-                    device_map=device_map,
-                    trust_remote_code=True,
-                )
+                try:
+                    base_model = cls.from_pretrained(
+                        model_name_or_path,
+                        dtype=dtype,
+                        device_map=device_map,
+                        trust_remote_code=True,
+                    )
+                except TypeError:
+                    base_model = cls.from_pretrained(
+                        model_name_or_path,
+                        torch_dtype=dtype,
+                        device_map=device_map,
+                        trust_remote_code=True,
+                    )
                 break
             except Exception as exc:
                 errors.append(f'{cls_name}: {exc}')
@@ -631,7 +642,7 @@ def build_parser():
     tr.add_argument('--lr', type=float, default=1e-5)
     tr.add_argument('--kl-beta', type=float, default=0.02)
     tr.add_argument('--tool-cost', type=float, default=0.05)
-    tr.add_argument('--mismatch-penalty', type=float, default=0.25)
+    tr.add_argument('--mismatch-penalty', type=float, default=0.30)
     tr.add_argument('--timeout-penalty', type=float, default=1.0)
     tr.add_argument('--no-augment-divisions', action='store_true')
     tr.add_argument('--save-every', type=int, default=0)

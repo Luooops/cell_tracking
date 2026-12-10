@@ -110,16 +110,26 @@ class TestAgenticRLVR(unittest.TestCase):
             term_ev = [e for e in routed['events'] if e['kind'] == 'track_termination'][0]
             link_ev = [e for e in routed['events'] if e['kind'] == 'link_candidate'][0]
 
-            # 1) Recovering missed true division 1 -> (2, 3) over 1-branch continuation (0.5 -> 4.0 => +3.5)
+            # 1) Verified division (extend_temporal_view -> DIVIDE): +3.50 + 0.20 = +3.70 > blind 1-step DIVIDE (+3.10)
             r_div = score_episode(
                 well_gt, div_ev,
                 resolved=dict(action='DIVIDE', target_nodes=[(2, 2), (2, 3)], reason='ok'),
                 trace=dict(steps=[dict(tool='extend_temporal_view'), dict(decision='DIVIDE')]),
             )
             self.assertEqual(r_div['track_gain'], 3.5)
-            self.assertAlmostEqual(r_div['total'], 3.45)
+            self.assertTrue(r_div['verified'])
+            self.assertAlmostEqual(r_div['total'], 3.70)
 
-            # 2) KEEP_PROGCT in 1 step = 0.0; mismatched resegment_roi on g=1 link = -0.30; timeout = -1.0
+            r_div_blind = score_episode(
+                well_gt, div_ev,
+                resolved=dict(action='DIVIDE', target_nodes=[(2, 2), (2, 3)], reason='blind'),
+                trace=dict(steps=[dict(decision='DIVIDE')]),
+            )
+            self.assertFalse(r_div_blind['verified'])
+            self.assertAlmostEqual(r_div_blind['total'], 3.10)
+            self.assertGreater(r_div['total'], r_div_blind['total'])
+
+            # 2) KEEP_PROGCT in 1 step = 0.0; mismatched resegment_roi on g=1 link = -0.35; timeout = -1.05
             r_keep = score_episode(
                 well_gt, link_ev,
                 resolved=dict(action='KEEP_PROGCT', target_nodes=[], reason='ok'),
@@ -132,7 +142,7 @@ class TestAgenticRLVR(unittest.TestCase):
                 resolved=dict(action='KEEP_PROGCT', target_nodes=[], reason='ok'),
                 trace=dict(steps=[dict(tool='resegment_roi'), dict(decision='KEEP_PROGCT')]),
             )
-            self.assertAlmostEqual(r_mismatch['total'], -0.30)
+            self.assertAlmostEqual(r_mismatch['total'], -0.35)
             self.assertEqual(r_mismatch['mismatched_tools'], 1)
 
             r_timeout = score_episode(
@@ -151,14 +161,22 @@ class TestAgenticRLVR(unittest.TestCase):
             )
             self.assertLessEqual(r_false_div['track_gain'], -5.0)
 
-            # 4) Bridging true g=3 gap (1, 5) -> (4, 6) gives +1.5 track_gain
+            # 4) Verified g=3 gap bridge (resegment_roi -> LINK): +1.50 + 0.20 = +1.70 > blind 1-step bridge (+1.10)
             r_bridge = score_episode(
                 well_gt, term_ev,
                 resolved=dict(action='LINK', target_nodes=[(4, 6)], reason='gap'),
                 trace=dict(steps=[dict(tool='resegment_roi'), dict(decision='LINK')]),
             )
             self.assertEqual(r_bridge['track_gain'], 1.5)
-            self.assertAlmostEqual(r_bridge['total'], 1.45)
+            self.assertTrue(r_bridge['verified'])
+            self.assertAlmostEqual(r_bridge['total'], 1.70)
+
+            r_bridge_blind = score_episode(
+                well_gt, term_ev,
+                resolved=dict(action='LINK', target_nodes=[(4, 6)], reason='blind_gap'),
+                trace=dict(steps=[dict(decision='LINK')]),
+            )
+            self.assertAlmostEqual(r_bridge_blind['total'], 1.10)
 
     def test_leakage_guards_reject_held_out_wells_and_hela(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,6 +204,11 @@ class TestAgenticRLVR(unittest.TestCase):
         adv, flat = compute_grpo_advantages([1.0, 1.0, 1.0, 1.0])
         self.assertTrue(flat)
         self.assertTrue(np.allclose(adv, 0.0))
+
+        # Advantage scale floor prevents tiny 0.05 tool fees from exploding into +-1.0 advantages
+        adv_small, flat_small = compute_grpo_advantages([0.0, -0.05, 0.0, -0.05])
+        self.assertFalse(flat_small)
+        self.assertLess(float(np.abs(adv_small).max()), 0.10)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
