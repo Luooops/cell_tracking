@@ -66,7 +66,7 @@ class VerifiableWellGT:
             return False
         return True
 
-    def assignment_utility(self, src_node, mode, target_nodes):
+    def assignment_utility(self, src_node, mode, target_nodes, false_div_penalty=3.5):
         """Local CTC AOGM + BC utility of assigning `src_node` -> `target_nodes` under `mode`."""
         u = self.to_gt_node(src_node)
         out_links = self.direct_from.get(u, ())
@@ -104,7 +104,7 @@ class VerifiableWellGT:
                 1 for v in known_targets
                 if any(lk.src != u and lk.kind != UNKNOWN for lk in self.direct_to.get(v, ()))
             )
-            return -3.5 - 0.5 * collision
+            return -float(false_div_penalty) - 0.5 * collision
 
         return 0.0
 
@@ -180,7 +180,8 @@ def event_needs_override(well_gt, event):
 
 
 def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_penalty=0.35, timeout_penalty=1.0,
-                  verify_bonus=0.20, unverified_override_penalty=0.40):
+                  verify_bonus=0.20, unverified_override_penalty=0.40,
+                  missed_override_penalty=0.0, false_div_penalty=3.5):
     """Compute the verifiable scalar reward and diagnostic breakdown for one agent rollout.
 
     Verification-gated tool shaping:
@@ -190,6 +191,9 @@ def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_pena
         `+verify_bonus`, first tool free) and penalizes blind 1-step overrides (`-unverified_override_penalty`).
       - `track_termination` rewards 2-step gap-signal verification (`resegment_roi` -> valid terminal decision:
         `+verify_bonus`, first tool free) and penalizes blind 1-step gap bridges (`-unverified_override_penalty`).
+      - Optional GRPO v3 anti-collapse shaping: `missed_override_penalty > 0` penalizes `KEEP_PROGCT` when a strictly
+        better local override exists (and withholds `verify_bonus` on missed overrides), while `false_div_penalty`
+        controls the false-division penalty magnitude (default 3.5; v3 recommends 2.5).
     """
     src_node = (int(event['frame']), int(event['src_label']))
     if not well_gt.is_verifiable_source(src_node):
@@ -198,12 +202,15 @@ def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_pena
     base_mode, base_targets = _progct_baseline_assignment(event)
     ag_mode, ag_targets, invalid_pen = _agent_assignment(event, resolved)
 
-    u_base = well_gt.assignment_utility(src_node, base_mode, base_targets)
-    u_agent = well_gt.assignment_utility(src_node, ag_mode, ag_targets)
+    u_base = well_gt.assignment_utility(src_node, base_mode, base_targets, false_div_penalty=false_div_penalty)
+    u_agent = well_gt.assignment_utility(src_node, ag_mode, ag_targets, false_div_penalty=false_div_penalty)
     track_gain = float(u_agent - u_base + invalid_pen)
 
     timed_out = resolved.get('reason') == 'fallback_no_valid_decision'
     overrode = (ag_mode != base_mode) or (set(ag_targets) != set(base_targets))
+    missed_override = (not overrode) and float(missed_override_penalty) > 0.0 and event_needs_override(well_gt, event)
+    if missed_override:
+        track_gain -= float(missed_override_penalty)
 
     tool_reward = 0.0
     n_tools = 0
@@ -231,7 +238,7 @@ def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_pena
         verified = 'resegment_roi' in tools_used
 
     if not timed_out and invalid_pen == 0.0:
-        if verified and mismatched_tools == 0:
+        if verified and mismatched_tools == 0 and not missed_override:
             tool_reward += float(verify_bonus)
         elif overrode and event['kind'] in ('division_candidate', 'track_termination') and not verified:
             tool_reward -= float(unverified_override_penalty)
@@ -251,6 +258,7 @@ def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_pena
         mismatched_tools=mismatched_tools,
         verified=bool(verified),
         timed_out=bool(timed_out),
+        missed_override=bool(missed_override),
     )
 
 

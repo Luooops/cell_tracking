@@ -536,6 +536,8 @@ def run_grpo_train(args, policy_override=None):
                     tool_cost=args.tool_cost,
                     mismatch_penalty=args.mismatch_penalty,
                     timeout_penalty=args.timeout_penalty,
+                    missed_override_penalty=args.missed_override_penalty,
+                    false_div_penalty=args.false_div_penalty,
                 )
                 rollouts.append((turns, resolved, trace, sc))
                 rewards.append(sc['total'])
@@ -614,6 +616,8 @@ def run_grpo_train(args, policy_override=None):
         lr=args.lr,
         kl_beta=args.kl_beta,
         tool_cost=args.tool_cost,
+        missed_override_penalty=args.missed_override_penalty,
+        false_div_penalty=args.false_div_penalty,
         pool_counts=pool_counts,
         optimizer_steps=opt_steps,
         flat_groups=flat_groups,
@@ -665,6 +669,10 @@ def build_parser():
     tr.add_argument('--tool-cost', type=float, default=0.05)
     tr.add_argument('--mismatch-penalty', type=float, default=0.35)
     tr.add_argument('--timeout-penalty', type=float, default=1.0)
+    tr.add_argument('--missed-override-penalty', type=float, default=0.0,
+                    help='Penalty on KEEP_PROGCT when a strictly better override exists (GRPO v3 recommends 1.5)')
+    tr.add_argument('--false-div-penalty', type=float, default=3.5,
+                    help='Penalty magnitude for a false division (GRPO v3 recommends 2.5)')
     tr.add_argument('--no-augment-divisions', action='store_true')
     tr.add_argument('--save-every', type=int, default=0)
     tr.add_argument('--seed', type=int, default=0)
