@@ -118,7 +118,13 @@ def build_event_prompt(event, tag_map, frames_shown, step_idx, max_steps):
     if step_idx + 1 >= max_steps:
         lines.append("Final step reached: you MUST output a terminal JSON decision now.")
     else:
-        lines.append(f"Step {step_idx + 1}/{max_steps}: call one JSON tool if needed, or output a final JSON decision.")
+        if event['kind'] == 'division_candidate':
+            hint = "Recommended tool before DIVIDE: extend_temporal_view (or query_graph_context); do NOT call resegment_roi on g=1."
+        elif event['kind'] == 'track_termination':
+            hint = "Recommended tool before LINK: resegment_roi to verify unsegmented fluorescence in the gap frame."
+        else:
+            hint = "Output KEEP_PROGCT directly unless visual/graph evidence clearly contradicts ProGCT (do NOT call resegment_roi on g=1)."
+        lines.append(f"Step {step_idx + 1}/{max_steps}: {hint}")
     return '\n'.join(lines)
 
 

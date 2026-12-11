@@ -8,13 +8,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from models.agentic_tracking.reward import VerifiableWellGT, build_well_training_events, score_episode
+from models.agentic_tracking.reward import VerifiableWellGT, build_well_training_events, event_needs_override, score_episode
 from models.agentic_tracking.rl_train import (
     TrainableVLMPolicy,
     collect_leak_free_training_pool,
     compute_grpo_advantages,
     extend_inputs_for_scoring,
     main as rl_main,
+    sample_balanced_curriculum,
     schulman_kl_from_logps,
     sequence_token_logprobs,
 )
@@ -142,7 +143,7 @@ class TestAgenticRLVR(unittest.TestCase):
                 resolved=dict(action='KEEP_PROGCT', target_nodes=[], reason='ok'),
                 trace=dict(steps=[dict(tool='resegment_roi'), dict(decision='KEEP_PROGCT')]),
             )
-            self.assertAlmostEqual(r_mismatch['total'], -0.35)
+            self.assertAlmostEqual(r_mismatch['total'], -0.40)
             self.assertEqual(r_mismatch['mismatched_tools'], 1)
 
             r_timeout = score_episode(
@@ -307,6 +308,47 @@ class TestAgenticRLVR(unittest.TestCase):
         self.assertTrue(np.isfinite(loss_val))
         self.assertGreaterEqual(kl_val, 0.0)
         self.assertIsNotNone(pol.model.head.weight.grad)
+
+    def test_already_accepted_divisions_skip_router_and_produce_augdiv_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, run_parent = _write_synthetic_ctc_and_run(root)
+            _add_gt_track_table(data_dir)
+
+            # Turn frame-1 mother 1 -> (2, 3) into an already-accepted confident ProGCT division (p_div = 0.96, 0.94)
+            edges_path = run_parent / 's01' / 'edges.npz'
+            d = dict(np.load(edges_path))
+            for idx in range(len(d['round'])):
+                if int(d['src_frame'][idx]) == 1 and int(d['src_label'][idx]) == 1 and int(d['dst_label'][idx]) in (2, 3):
+                    d['p_div'][idx] = 0.95
+                    d['p'][idx] = 0.02
+                    d['mi'][idx] = 0.005
+                    d['chosen'][idx] = True
+            np.savez_compressed(edges_path, **d)
+
+            # 1) Router must NOT wastefully route an already-divided confident mother as division_candidate or link_candidate
+            routed = route_well(run_parent / 's01', data_root=data_dir, well='s01')
+            r1_srcs = [(e['kind'], e['frame'], e['src_label']) for e in routed['events'] if e.get('round') == 1]
+            self.assertNotIn(('division_candidate', 1, 1), r1_srcs)
+            self.assertNotIn(('link_candidate', 1, 1), r1_srcs)
+
+            # 2) Training event builder MUST turn it into an `augdiv_` positive-override training episode!
+            well_gt, train_evs = build_well_training_events(data_dir, 's01', run_parent / 's01', augment_divisions=True)
+            augdivs = [e for e in train_evs if e['event_id'].startswith('augdiv_')]
+            self.assertEqual(len(augdivs), 1)
+            self.assertTrue(event_needs_override(well_gt, augdivs[0]))
+
+            # 3) Stratified curriculum balances positive-override and negative-keep items ~1:1
+            fake_pool = {
+                'division_candidate': (
+                    [dict(needs_override=True, id=f'p{i}') for i in range(10)]
+                    + [dict(needs_override=False, id=f'n{i}') for i in range(50)]
+                )
+            }
+            sched = sample_balanced_curriculum(fake_pool, n_episodes=20, seed=0)
+            pos_n = sum(1 for it in sched if it['needs_override'])
+            self.assertGreaterEqual(pos_n, 9)
+            self.assertLessEqual(pos_n, 13)
 
 
 if __name__ == '__main__':

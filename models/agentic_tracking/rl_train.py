@@ -20,7 +20,7 @@ import time
 import numpy as np
 
 from models.agentic_tracking.agent import run_event_loop
-from models.agentic_tracking.reward import build_well_training_events, score_episode
+from models.agentic_tracking.reward import build_well_training_events, event_needs_override, score_episode
 from models.agentic_tracking.router import RouterConfig
 from models.agentic_tracking.tools import VideoWorkspace
 from utils.config import read_config, resolve_dataset
@@ -88,6 +88,7 @@ def collect_leak_free_training_pool(train_sources, config_path='config.json', ex
                     well_run_dir=run_dir / w,
                     well_gt=well_gt,
                     event=ev,
+                    needs_override=event_needs_override(well_gt, ev),
                 )
                 pool_by_kind[ev['kind']].append(item)
 
@@ -95,23 +96,36 @@ def collect_leak_free_training_pool(train_sources, config_path='config.json', ex
 
 
 def sample_balanced_curriculum(pool_by_kind, n_episodes, seed=0):
-    """Sample a balanced curriculum across division_candidate (~50%), track_termination (~25%) and link_candidate (~25%)."""
+    """Sample a stratified curriculum across event kinds AND 1:1 positive-override vs negative-keep within each kind,
+    so neither 'always KEEP_PROGCT' nor 'always DIVIDE/LINK' can dominate expected reward."""
     rng = np.random.default_rng(seed)
-    weights = {'division_candidate': 0.50, 'track_termination': 0.25, 'link_candidate': 0.25}
+    weights = {'division_candidate': 0.55, 'track_termination': 0.25, 'link_candidate': 0.20}
+    pos_share_target = {'division_candidate': 0.55, 'track_termination': 0.50, 'link_candidate': 0.45}
     active = {k: list(v) for k, v in pool_by_kind.items() if v}
     if not active:
         raise ValueError('Training event pool is empty')
-
-    for items in active.values():
-        rng.shuffle(items)
 
     total_w = sum(weights.get(k, 0.25) for k in active)
     quotas = {k: int(round(n_episodes * weights.get(k, 0.25) / total_w)) for k in active}
     schedule = []
     for k, q in quotas.items():
-        src = active[k]
-        for i in range(q):
-            schedule.append(src[i % len(src)])
+        items = active[k]
+        pos = [it for it in items if it.get('needs_override')]
+        neg = [it for it in items if not it.get('needs_override')]
+        rng.shuffle(pos)
+        rng.shuffle(neg)
+        if pos and neg:
+            q_pos = int(round(q * pos_share_target.get(k, 0.5)))
+            q_neg = max(0, q - q_pos)
+            for i in range(q_pos):
+                schedule.append(pos[i % len(pos)])
+            for i in range(q_neg):
+                schedule.append(neg[i % len(neg)])
+        else:
+            src = pos or neg
+            for i in range(q):
+                schedule.append(src[i % len(src)])
+
     while len(schedule) < n_episodes:
         for k in sorted(active):
             if len(schedule) < n_episodes:
@@ -442,10 +456,17 @@ def run_grpo_train(args, policy_override=None):
         augment_divisions=not args.no_augment_divisions,
         seed=args.seed,
     )
-    pool_counts = {k: len(v) for k, v in pool_by_kind.items()}
+    pool_counts = {
+        k: dict(total=len(v), pos_override=sum(1 for it in v if it.get('needs_override')),
+                neg_keep=sum(1 for it in v if not it.get('needs_override')))
+        for k, v in pool_by_kind.items()
+    }
     print(f'[rl_train] training pool counts: {pool_counts}', flush=True)
 
     schedule = sample_balanced_curriculum(pool_by_kind, n_episodes=args.episodes, seed=args.seed)
+    sched_pos = sum(1 for it in schedule if it.get('needs_override'))
+    print(f'[rl_train] curriculum episodes={len(schedule)} (pos_override={sched_pos}, '
+          f'neg_keep={len(schedule) - sched_pos})', flush=True)
 
     if policy_override is not None:
         policy = policy_override
@@ -642,7 +663,7 @@ def build_parser():
     tr.add_argument('--lr', type=float, default=1e-5)
     tr.add_argument('--kl-beta', type=float, default=0.02)
     tr.add_argument('--tool-cost', type=float, default=0.05)
-    tr.add_argument('--mismatch-penalty', type=float, default=0.30)
+    tr.add_argument('--mismatch-penalty', type=float, default=0.35)
     tr.add_argument('--timeout-penalty', type=float, default=1.0)
     tr.add_argument('--no-augment-divisions', action='store_true')
     tr.add_argument('--save-every', type=int, default=0)

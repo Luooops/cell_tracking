@@ -37,6 +37,7 @@ class RouterConfig:
     div_high: float = 0.50
     div_pair_low: float = 0.02
     div_review_high: float = 0.75
+    review_chosen_divisions: bool = False
     link_low: float = 0.10
     link_high: float = 0.75
     mi_thresh: float = 0.08
@@ -198,10 +199,16 @@ def route_well(well_run_dir, data_root=None, well=None, config=RouterConfig()):
         ch = chosen[idxs]
         chosen_targets = [int(dst_l[i]) for i in idxs if chosen[i]]
 
-        hesitant_single = bool(np.any((p_divs >= config.div_low) & (p_divs < config.div_high)))
+        already_divided = len(chosen_targets) == 2
+        hesitant_single = bool((not already_divided) and np.any((p_divs >= config.div_low) & (p_divs < config.div_high)))
         sorted_pdiv = np.sort(p_divs)[::-1]
-        hesitant_pair = len(sorted_pdiv) >= 2 and sorted_pdiv[0] >= config.div_low and sorted_pdiv[1] >= config.div_pair_low
-        uncertain_chosen_div = len(chosen_targets) == 2 and (
+        hesitant_pair = (
+            (not already_divided)
+            and len(sorted_pdiv) >= 2
+            and sorted_pdiv[0] >= config.div_low
+            and sorted_pdiv[1] >= config.div_pair_low
+        )
+        uncertain_chosen_div = config.review_chosen_divisions and already_divided and (
             float(p_div[idxs][ch].min()) < config.div_review_high or float(mis[ch].max()) >= config.mi_thresh
         )
         if not (hesitant_single or hesitant_pair or uncertain_chosen_div):
@@ -245,6 +252,8 @@ def route_well(well_run_dir, data_root=None, well=None, config=RouterConfig()):
         mis = mi[idxs]
         ch = chosen[idxs]
         chosen_targets = [int(dst_l[i]) for i in idxs if chosen[i]]
+        if r == 1 and len(chosen_targets) == 2:
+            continue
 
         uncertain_chosen = bool(ch.any() and (float(ps[ch].min()) < config.link_high or float(mis[ch].max()) >= config.mi_thresh))
         hesitant_unchosen = bool((~ch.any() or float(ps[ch].min()) < config.link_high) and np.any(ps[~ch] >= config.link_low))

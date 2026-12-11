@@ -141,7 +141,45 @@ def _agent_assignment(event, resolved):
     return base_mode, base_targets, -0.5
 
 
-def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_penalty=0.30, timeout_penalty=1.0,
+def event_needs_override(well_gt, event):
+    """Return True iff some legal candidate action (`DIVIDE`, `LINK`, `UNLINK`) strictly improves local GT utility
+    over ProGCT's current baseline assignment on `event`."""
+    src_node = (int(event['frame']), int(event['src_label']))
+    if not well_gt.is_verifiable_source(src_node):
+        return False
+    base_mode, base_targets = _progct_baseline_assignment(event)
+    u_base = well_gt.assignment_utility(src_node, base_mode, base_targets)
+    best_alt = u_base
+
+    if event['kind'] == 'division_candidate':
+        dst_f = int(event['dst_frame'])
+        c_labels = [int(c['dst_label']) for c in event.get('candidates', ())[:4]]
+        for i in range(len(c_labels)):
+            for j in range(i + 1, len(c_labels)):
+                pair = [(dst_f, c_labels[i]), (dst_f, c_labels[j])]
+                if base_mode != 'division' or set(pair) != set(base_targets):
+                    best_alt = max(best_alt, well_gt.assignment_utility(src_node, 'division', pair))
+        for lbl in c_labels:
+            single = [(dst_f, lbl)]
+            if base_mode != 'continuation' or single != base_targets:
+                best_alt = max(best_alt, well_gt.assignment_utility(src_node, 'continuation', single))
+    elif event['kind'] == 'link_candidate':
+        dst_f = int(event['dst_frame'])
+        for c in event.get('candidates', ())[:4]:
+            single = [(dst_f, int(c['dst_label']))]
+            if base_mode != 'continuation' or single != base_targets:
+                best_alt = max(best_alt, well_gt.assignment_utility(src_node, 'continuation', single))
+        if base_mode != 'unmatched':
+            best_alt = max(best_alt, well_gt.assignment_utility(src_node, 'unmatched', []))
+    elif event['kind'] == 'track_termination':
+        for orph in event.get('orphan_starts', ())[:4]:
+            single = [(int(orph['frame']), int(orph['label']))]
+            best_alt = max(best_alt, well_gt.assignment_utility(src_node, 'continuation', single))
+
+    return bool(best_alt > u_base + 0.1)
+
+
+def score_episode(well_gt, event, resolved, trace, tool_cost=0.05, mismatch_penalty=0.35, timeout_penalty=1.0,
                   verify_bonus=0.20, unverified_override_penalty=0.40):
     """Compute the verifiable scalar reward and diagnostic breakdown for one agent rollout.
 
@@ -289,16 +327,13 @@ def build_well_training_events(data_root, well, well_run_dir, router_cfg=RouterC
         cand_gt_map = {int(dst_l[i]): well_gt.to_gt_node((t + 1, int(dst_l[i])))[1] for i in idxs}
 
         if len(true_divs) == 2 and true_divs.issubset(set(cand_gt_map.values())):
-            # Build a simulated unseen-domain hesitant division (1 daughter linked as continuation, p_div in 0.14..0.46)
+            # Build a simulated unseen-domain hesitant missed division (1 daughter linked as continuation, p_div in 0.12..0.46)
             d_idxs = [i for i in idxs if cand_gt_map[int(dst_l[i])] in true_divs]
             other_idxs = [i for i in idxs if i not in d_idxs]
-            sim_p1 = float(rng.uniform(0.24, 0.47))
-            sim_p2 = float(rng.uniform(0.12, min(0.45, sim_p1)))
-            keep_accepted = bool(rng.random() < 0.30)
-            if keep_accepted:
-                # 30% of augmented divisions stay as borderline accepted divisions (0.51..0.72) to train KEEP_PROGCT!
-                sim_p1 = float(rng.uniform(0.54, 0.73))
-                sim_p2 = float(rng.uniform(0.51, sim_p1))
+            rng.shuffle(d_idxs)
+            sim_p1 = float(rng.uniform(0.22, 0.47))
+            sim_p2 = float(rng.uniform(0.10, min(0.45, sim_p1)))
+            unmatched_mother = bool(rng.random() < 0.20)
 
             cands = []
             for rank, i in enumerate(d_idxs[:2]):
@@ -306,8 +341,8 @@ def build_well_training_events(data_root, well, well_run_dir, router_cfg=RouterC
                 dd = det_by_key.get((t + 1, dl))
                 d_area = float(dd['area']) if dd else 0.0
                 pd_val = sim_p1 if rank == 0 else sim_p2
-                ps_val = float(rng.uniform(0.35, 0.62)) if (rank == 0 and not keep_accepted) else float(rng.uniform(0.05, 0.25))
-                is_ch = True if keep_accepted else (rank == 0)
+                ps_val = float(rng.uniform(0.35, 0.62)) if (rank == 0 and not unmatched_mother) else float(rng.uniform(0.05, 0.28))
+                is_ch = (rank == 0) and (not unmatched_mother)
                 cands.append(dict(
                     dst_label=dl,
                     dst_track_id=int(dd['track_id']) if dd else -1,
